@@ -2351,6 +2351,105 @@ fn a_component_deleted_or_added_keeps_the_others_results() {
     assert_eq!(summary(&m.state()), from_scratch(&doc));
 }
 
+/// Small component with a block, a hole and construction point `P`, then Heavy with a plate and
+/// several holes that do not read `P` (#29661). Timeline order matches the slow case: Small, then
+/// Heavy.
+fn unused_point_before_heavy_holes(holes: usize) -> (Document, u64) {
+    let mut doc = Document::new("unused point before heavy");
+    let small = doc.add_component(Some("Small"), 0).unwrap();
+    let heavy = doc.add_component(Some("Heavy"), 0).unwrap();
+    add_in(
+        &mut doc,
+        small,
+        "Block",
+        serde_json::json!({"type": "box", "corner": [200.0, 0.0, 0.0], "length": "20", "width": "20", "height": "20", "operation": "new_body"}),
+    );
+    doc.feature_mut(doc.find_feature("Block").unwrap().id).unwrap().body_names = vec!["Block".into()];
+    add_in(
+        &mut doc,
+        small,
+        "Block hole",
+        serde_json::json!({"type": "hole", "position": [210.0, 10.0, 20.0], "direction": [0.0, 0.0, -1.0], "diameter": "6"}),
+    );
+    let point = doc
+        .add_feature(
+            FeatureKind::ConstructionPoint { def: construct::PointDef::At { point: construct::GeoRef::Point { p: Vec3::new(213.0, 10.0, 20.0) } } },
+            Some("P"),
+        )
+        .unwrap();
+    doc.feature_mut(point).unwrap().component = small;
+    add_in(
+        &mut doc,
+        heavy,
+        "Plate",
+        serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "100", "width": "100", "height": "10", "operation": "new_body"}),
+    );
+    doc.feature_mut(doc.find_feature("Plate").unwrap().id).unwrap().body_names = vec!["Plate".into()];
+    for i in 0..holes {
+        let x = 5.0 + 9.0 * (i % 11) as f64;
+        let y = 5.0 + 9.0 * (i / 11) as f64;
+        add_in(
+            &mut doc,
+            heavy,
+            &format!("Hole {i}"),
+            serde_json::json!({"type": "hole", "position": [x, y, 10.0], "direction": [0.0, 0.0, -1.0], "diameter": "5", "depth": "4"}),
+        );
+    }
+    (doc, point)
+}
+
+/// Deleting or suppressing a construction point that nothing later reads must not rebuild the
+/// features after it, even in another component (#29661). A feature that does read the point
+/// still rebuilds when the point goes.
+#[test]
+fn deleting_an_unused_construction_point_keeps_later_features() {
+    let holes = 5;
+    let (doc, point) = unused_point_before_heavy_holes(holes);
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let after_point = doc.features.iter().skip_while(|f| f.id != point).skip(1).count();
+    assert!(after_point > holes, "plate and holes follow the point");
+
+    let mut without = doc.clone();
+    without.delete_feature(point).unwrap();
+    m.evaluate(&without);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0, "unused point deleted: later features kept, recomputed {}", m.last_recomputed);
+    assert_eq!(summary(&m.state()), from_scratch(&without));
+    assert!(m.state().construct.iter().all(|c| c.feature != point), "deleted point is gone from the model");
+
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0, "undo of the delete evaluates nothing again");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+
+    let mut suppressed = doc.clone();
+    suppressed.feature_mut(point).unwrap().suppressed = true;
+    m.evaluate(&suppressed);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0, "unused point suppressed: later features kept");
+    assert_eq!(summary(&m.state()), from_scratch(&suppressed));
+    assert!(m.state().construct.iter().all(|c| c.feature != point), "suppressed point is gone from the model");
+
+    // A later feature that names the point must rebuild when the point is removed.
+    let mut dependent = doc.clone();
+    let stop = dependent
+        .add_feature(
+            FeatureKind::ConstructionPoint { def: construct::PointDef::At { point: construct::GeoRef::ConstructPoint { feature: point.into() } } },
+            Some("Q"),
+        )
+        .unwrap();
+    dependent.feature_mut(stop).unwrap().component = dependent.find_component("Small").unwrap();
+    m.evaluate(&dependent);
+    no_errors(&m);
+    let mut lost = dependent.clone();
+    lost.delete_feature(point).unwrap();
+    m.evaluate(&lost);
+    assert!(m.last_recomputed >= 1, "a feature that named the point must rebuild: {}", m.last_recomputed);
+    assert!(m.result(stop).and_then(|r| r.error.as_ref()).is_some(), "Q fails without P: {:?}", m.result(stop).map(|r| &r.error));
+}
+
 /// A body made under the name its feature stores is not reused under another body of that name:
 /// a component added before it that takes the name makes the feature name its body otherwise.
 #[test]

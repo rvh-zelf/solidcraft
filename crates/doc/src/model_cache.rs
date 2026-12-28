@@ -2457,7 +2457,7 @@ impl Model {
             // A fingerprint reads the state before its feature (where the bodies it takes lie).
             // After a state the file left out, the saved one is taken: `evaluate` works that state
             // out, checks the fingerprints after it, and evaluates again from one that differs.
-            prev = if exact {
+            let fp = if exact {
                 chain_fingerprint(eval_doc, &vals, f, prev, i >= marker, &import_digests, Some(&before), &constructions, &feature_components)
             } else {
                 saved
@@ -2466,10 +2466,12 @@ impl Model {
             // An old sheet feature may have cleared a different sheet's export warning.
             // Only a read-only link recovering another build's solids needs no such check.
             if r.get("id").and_then(Json::as_u64) != Some(f.id)
-                || (saved != prev && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
+                || (saved != fp && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
             {
                 return Err(bad("saved model: the document changed"));
             }
+            // Construction geometry does not advance the chain for features after it (#29661).
+            super::advance_chain_prev(&mut prev, f, fp);
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
             // A file without room for every state keeps some features without one (#3220). A
             // failing feature is saved with its error and the state it left, and is taken as it
@@ -2839,8 +2841,10 @@ fn doc_evaluation_digest(
     doc.features.len().hash(&mut h);
     let mut prev_static = 0u64;
     for (i, (f, saved_fp)) in doc.features.iter().zip(feature_fingerprints).enumerate() {
-        prev_static = fingerprint(doc, prev_static, f, vals, i >= marker, import_digests);
-        prev_static.hash(&mut h);
+        let fp = fingerprint(doc, prev_static, f, vals, i >= marker, import_digests);
+        fp.hash(&mut h);
+        // Match [`super::advances_chain`]: unused constructions do not shift later keys (#29661).
+        super::advance_chain_prev(&mut prev_static, f, fp);
         turns_digest(doc, vals, f).hash(&mut h);
         blend_suppressed_makers_digest(doc, f).hash(&mut h);
         saved_fp.hash(&mut h);

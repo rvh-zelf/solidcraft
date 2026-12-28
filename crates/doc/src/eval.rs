@@ -7314,6 +7314,49 @@ fn construction_indices(doc: &Document) -> Vec<usize> {
     doc.features.iter().enumerate().filter_map(|(i, f)| f.kind.is_construction().then_some(i)).collect()
 }
 
+/// Whether this feature's fingerprint becomes `prev` for the next one.
+///
+/// Construction planes, axes and points are only read when a later feature names them
+/// ([`construct_digest`]). Putting them in the chain would rebuild every later feature when an
+/// unused construction is added, removed, suppressed or reordered (#29661), against the rule that
+/// adding the first construction leaves the keys of features that do not name it alone.
+fn advances_chain(f: &Feature) -> bool {
+    !f.kind.is_construction()
+}
+
+/// Carry `fp` into `prev` when `f` advances the chain ([`advances_chain`]).
+fn advance_chain_prev(prev: &mut u64, f: &Feature, fp: u64) {
+    if advances_chain(f) {
+        *prev = fp;
+    }
+}
+
+/// The chain fingerprint carried into the feature at `index`: the fingerprint of the latest
+/// earlier feature that advances the chain, or 0 when there is none.
+fn chain_prev_at(doc: &Document, results: &[FeatureResult], index: usize) -> u64 {
+    doc.features.iter().zip(results).take(index).rev().find(|(f, _)| advances_chain(f)).map(|(_, r)| r.fingerprint).unwrap_or(0)
+}
+
+/// Cached or prior result `old` with the construction geometry of `before` (the model before this
+/// feature), plus any constructions this feature itself contributed in `old`.
+///
+/// Whole-state reuse must not bring back a deleted or suppressed construction, or leave out one
+/// that was added earlier, when the feature's own fingerprint still matches (#29661).
+fn with_constructs_from(old: &Arc<ModelState>, before: &ModelState, feature: u64) -> Arc<ModelState> {
+    let mine: Vec<crate::construct::Construct> = old.construct.iter().filter(|c| c.feature == feature).cloned().collect();
+    let same = old.construct.len() == before.construct.len().saturating_add(mine.len())
+        && old.construct.iter().take(before.construct.len()).eq(before.construct.iter())
+        && old.construct.iter().skip(before.construct.len()).eq(mine.iter());
+    if same {
+        return old.clone();
+    }
+    let mut next = (**old).clone();
+    next.construct.clear();
+    next.construct.extend(before.construct.iter().cloned());
+    next.construct.extend(mine);
+    Arc::new(next)
+}
+
 /// A feature's fingerprint in the chain after `prev`: its own inputs, where it is placed, and
 /// the sheet metal or plastic rules it takes defaults from.
 #[allow(clippy::too_many_arguments)]
@@ -13136,7 +13179,7 @@ impl Model {
             }
         }
         let components = FeatureComponents::new(doc);
-        let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
+        let mut prev_fp = chain_prev_at(doc, &self.results, first);
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
             if let Some(s) = stepper.as_mut() {
@@ -13145,9 +13188,10 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
+            let fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
+            advance_chain_prev(&mut prev_fp, f, fp);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
-                r.refingerprint(prev_fp, &mut self.import_layouts);
+                r.refingerprint(fp, &mut self.import_layouts);
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
                     if let Some(s) = stepper.as_mut() {
                         s.advance(&mut resolved_joints, vals, f, &prev_state, &r.state);
@@ -13259,7 +13303,8 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
+            let fp = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
+            advance_chain_prev(&mut prev, f, fp);
             let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
             if !r.skipped {
                 let prev_state = state.clone();
@@ -13272,7 +13317,7 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
+            !r.unkept && r.id == f.id && r.fingerprint == fp && posed
         })
     }
 
@@ -13730,7 +13775,7 @@ impl Model {
                 let cancelled = watched.step(i);
                 let mut fp =
                     chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
-                prev_fp = fp;
+                advance_chain_prev(&mut prev_fp, f, fp);
                 let pose = pose_only(f).then(|| placement_digest(eval_doc, f, Some(&state), &components));
                 if let Some(pose) = pose {
                     poses.insert(f.id, pose);
@@ -13760,11 +13805,12 @@ impl Model {
                 // stands while it would fail with the same words: evaluated again, it would have
                 // every feature after it looked up again too, and those a large design's cache has
                 // no room for built again, at every refresh (#37961).
+                // Same index first; after a delete the timeline shortens, so also match by id with
+                // the same fingerprint (#29661).
+                let prior = self.results.get(i).filter(|old| old.id == f.id).or_else(|| self.results.iter().find(|old| old.id == f.id));
                 if reuse
                     && !unkept
-                    && let Some(old) = self
-                        .results
-                        .get(i)
+                    && let Some(old) = prior
                         .filter(current)
                         .filter(|old| failed_sketch.is_none() || old.skipped || old.error == failed_sketch)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
@@ -13785,14 +13831,14 @@ impl Model {
                     }
                     if moved.is_empty() {
                         if !old.skipped {
-                            state = old.state.clone();
+                            state = with_constructs_from(&old.state, &state, f.id);
                         }
-                        out.push(old.clone());
+                        out.push(FeatureResult { state: state.clone(), fingerprint: fp, ..old.clone() });
                     } else {
                         if !old.skipped {
-                            state = with_moved(&old.state, &moved);
+                            state = with_constructs_from(&with_moved(&old.state, &moved), &state, f.id);
                         }
-                        out.push(FeatureResult { state: state.clone(), ..old.clone() });
+                        out.push(FeatureResult { state: state.clone(), fingerprint: fp, ..old.clone() });
                     }
                     if !old.skipped
                         && old.error.is_none()
@@ -13802,9 +13848,9 @@ impl Model {
                     }
                     continue;
                 }
-                // Reuse goes on past a pose-only feature evaluated again for its pose alone.
-                let reusing = reuse && !unkept && pose.is_some();
-                reuse = unkept && !cancelled;
+                // Skipped before clearing `reuse`: a suppressed construction does not change
+                // bodies, so features after it that do not name it still stand (#29661). A
+                // suppressed solid still breaks the reuse chain below.
                 if f.suppressed || rolled_back || cancelled {
                     out.push(FeatureResult {
                         id: f.id,
@@ -13829,8 +13875,14 @@ impl Model {
                         unchecked: None,
                         unretried: false,
                     });
+                    if advances_chain(f) {
+                        reuse = false;
+                    }
                     continue;
                 }
+                // Reuse goes on past a pose-only feature evaluated again for its pose alone.
+                let reusing = reuse && !unkept && pose.is_some();
+                reuse = unkept && !cancelled;
                 // Taken from the design each time: a state taken from an earlier evaluation may have
                 // been made before a rename freed a name or a feature was suppressed.
                 if state.reserved_body_names != reserved {
@@ -13930,7 +13982,7 @@ impl Model {
                     component_keys.insert(f.id, key.reached);
                     let before_rolled = stepper.is_some().then(|| state.clone());
                     if r.error.is_none() {
-                        state = r.state.clone();
+                        state = with_constructs_from(&r.state, &state, f.id);
                     }
                     reuse &= r.error.is_some() == unkept_error;
                     let ok = r.error.is_none();
@@ -13938,6 +13990,7 @@ impl Model {
                     let warning = if ok { with_retained_notes(doc, warning, f, &state) } else { warning };
                     out.push(FeatureResult {
                         state: state.clone(),
+                        fingerprint: fp,
                         unkept: false,
                         unkept_error: false,
                         warning,
@@ -13964,7 +14017,7 @@ impl Model {
                     restored += 1;
                     let before_cache = stepper.is_some().then(|| state.clone());
                     if c.error.is_none() {
-                        state = c.state.clone();
+                        state = with_constructs_from(&c.state, &state, f.id);
                     }
                     // A kept result after an unexpected failure (or unexpected recovery) would not
                     // be this evaluation's; a feature saved as errored leaves `state` unchanged (#18815).
@@ -14170,7 +14223,8 @@ impl Model {
                         &constructions,
                         &components,
                     );
-                    prev_fp = fp;
+                    prev_fp = prev_fp_in;
+                    advance_chain_prev(&mut prev_fp, f, fp);
                     key = EvalKey::with_state_digest(
                         eval_doc,
                         vals,
@@ -15614,10 +15668,11 @@ impl Model {
         let (empty, mut prev) = (ModelState::default(), 0);
         let mut st = &empty;
         for (i, (r, f)) in self.results.iter().zip(&previous.features).enumerate() {
-            prev = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions, &components);
-            if r.fingerprint != prev {
+            let fp = chain_fingerprint(previous, &before, f, prev, i >= marker, &self.import_digests, Some(st), &constructions, &components);
+            if r.fingerprint != fp {
                 return false;
             }
+            advance_chain_prev(&mut prev, f, fp);
             st = &*r.state;
         }
         if let Some(v) = before.remove(old) {
@@ -15788,7 +15843,7 @@ impl Model {
             }
         }
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
-        let mut prev = last.map_or(0, |r| r.fingerprint);
+        let mut prev = chain_prev_at(doc, &self.results, start);
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
         let components = FeatureComponents::new(doc);
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
@@ -15799,8 +15854,9 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&*base_vals);
-            prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
-            r.refingerprint(prev, &mut self.import_layouts);
+            let fp = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
+            advance_chain_prev(&mut prev, f, fp);
+            r.refingerprint(fp, &mut self.import_layouts);
             let prev_state = before;
             before = r.state.clone();
             if i < marker
