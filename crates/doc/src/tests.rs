@@ -2398,56 +2398,127 @@ fn unused_point_before_heavy_holes(holes: usize) -> (Document, u64) {
     (doc, point)
 }
 
+/// How many Heavy features stand after construction point `P` in the unused-point timeline.
+fn heavy_after_point(doc: &Document, point: u64) -> usize {
+    doc.features.iter().skip_while(|f| f.id != point).skip(1).filter(|f| f.name == "Plate" || f.name.starts_with("Hole ")).count()
+}
+
+/// Bodies and construction feature ids after an evaluation, for exact before/after checks (#29661).
+fn bodies_and_constructs(m: &Model) -> (Vec<(String, u64, i64, Vec<String>)>, Vec<u64>) {
+    let st = m.state();
+    (summary(&st), st.construct.iter().map(|c| c.feature).collect())
+}
+
 /// Deleting or suppressing a construction point that nothing later reads must not rebuild the
 /// features after it, even in another component (#29661). A feature that does read the point
-/// still rebuilds when the point goes.
+/// still rebuilds when the point goes. Undo and redo restore constructs with no ghost points.
 #[test]
 fn deleting_an_unused_construction_point_keeps_later_features() {
     let holes = 5;
     let (doc, point) = unused_point_before_heavy_holes(holes);
+    let heavy_n = heavy_after_point(&doc, point);
+    assert_eq!(heavy_n, 1 + holes, "plate and holes follow the point");
+
     let mut m = Model::new();
     m.evaluate(&doc);
     no_errors(&m);
-    let after_point = doc.features.iter().skip_while(|f| f.id != point).skip(1).count();
-    assert!(after_point > holes, "plate and holes follow the point");
+    let (bodies0, constructs0) = bodies_and_constructs(&m);
+    assert!(constructs0.contains(&point), "P is in the model after the first build");
 
+    // A: delete unused P before Heavy — zero Heavy rebuilds, bodies match a fresh evaluation.
     let mut without = doc.clone();
     without.delete_feature(point).unwrap();
     m.evaluate(&without);
     no_errors(&m);
-    assert_eq!(m.last_recomputed, 0, "unused point deleted: later features kept, recomputed {}", m.last_recomputed);
-    assert_eq!(summary(&m.state()), from_scratch(&without));
-    assert!(m.state().construct.iter().all(|c| c.feature != point), "deleted point is gone from the model");
+    assert_eq!(m.last_recomputed, 0, "A: unused point deleted: Heavy kept, recomputed {}", m.last_recomputed);
+    let (bodies_del, constructs_del) = bodies_and_constructs(&m);
+    assert_eq!(bodies_del, from_scratch(&without), "A: bodies match a design opened without P");
+    assert!(!constructs_del.contains(&point), "A: deleted point is gone from construct");
+    assert_eq!(bodies_del, bodies0, "A: Heavy bodies unchanged after deleting unused P");
 
+    // D: undo the delete — P returns, nothing rebuilds, no ghost construct entries.
     m.evaluate(&doc);
     no_errors(&m);
-    assert_eq!(m.last_recomputed, 0, "undo of the delete evaluates nothing again");
-    assert_eq!(summary(&m.state()), from_scratch(&doc));
+    assert_eq!(m.last_recomputed, 0, "D undo: evaluating the design with P again rebuilds nothing");
+    let (bodies_undo, constructs_undo) = bodies_and_constructs(&m);
+    assert_eq!(bodies_undo, bodies0);
+    assert_eq!(constructs_undo, constructs0, "D undo: constructs match the first build");
+    assert_eq!(bodies_undo, from_scratch(&doc));
 
+    // D: redo the delete — same as A again.
+    m.evaluate(&without);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0, "D redo: deleting P again rebuilds nothing");
+    let (bodies_redo, constructs_redo) = bodies_and_constructs(&m);
+    assert_eq!(bodies_redo, bodies_del);
+    assert!(!constructs_redo.contains(&point), "D redo: P stays out of construct");
+
+    // Back to the design with P for suppress/unsuppress.
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0);
+
+    // C: suppress unused P — zero Heavy rebuilds; P leaves construct.
     let mut suppressed = doc.clone();
     suppressed.feature_mut(point).unwrap().suppressed = true;
     m.evaluate(&suppressed);
     no_errors(&m);
-    assert_eq!(m.last_recomputed, 0, "unused point suppressed: later features kept");
-    assert_eq!(summary(&m.state()), from_scratch(&suppressed));
-    assert!(m.state().construct.iter().all(|c| c.feature != point), "suppressed point is gone from the model");
+    assert_eq!(m.last_recomputed, 0, "C suppress: unused point suppressed, Heavy kept");
+    let (bodies_sup, constructs_sup) = bodies_and_constructs(&m);
+    assert_eq!(bodies_sup, from_scratch(&suppressed));
+    assert_eq!(bodies_sup, bodies0, "C suppress: bodies unchanged");
+    assert!(!constructs_sup.contains(&point), "C suppress: P is gone from construct");
 
-    // A later feature that names the point must rebuild when the point is removed.
+    // C: unsuppress — P returns; Heavy still not rebuilt.
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(m.last_recomputed, 0, "C unsuppress: Heavy kept");
+    let (bodies_unsup, constructs_unsup) = bodies_and_constructs(&m);
+    assert_eq!(bodies_unsup, bodies0);
+    assert_eq!(constructs_unsup, constructs0, "C unsuppress: constructs match the first build");
+    assert!(constructs_unsup.contains(&point), "C unsuppress: P is back in construct");
+
+    // B: a later plane through P, and a point that names P, must rebuild when P is removed
+    // (never silently stale).
     let mut dependent = doc.clone();
+    let small = dependent.find_component("Small").unwrap();
+    let plane_on_p = dependent
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::ThroughPoint {
+                    base: Box::new(PlaneRef::Origin { name: "XY".into() }),
+                    point: Box::new(construct::GeoRef::ConstructPoint { feature: point.into() }),
+                },
+            },
+            Some("PlaneOnP"),
+        )
+        .unwrap();
+    dependent.feature_mut(plane_on_p).unwrap().component = small;
     let stop = dependent
         .add_feature(
             FeatureKind::ConstructionPoint { def: construct::PointDef::At { point: construct::GeoRef::ConstructPoint { feature: point.into() } } },
             Some("Q"),
         )
         .unwrap();
-    dependent.feature_mut(stop).unwrap().component = dependent.find_component("Small").unwrap();
+    dependent.feature_mut(stop).unwrap().component = small;
     m.evaluate(&dependent);
     no_errors(&m);
+    assert!(m.state().construct.iter().any(|c| c.feature == plane_on_p), "B setup: PlaneOnP is in construct");
+    assert!(m.state().construct.iter().any(|c| c.feature == stop), "B setup: Q is in construct");
+    let plane_before = m.result(plane_on_p).map(|r| (r.fingerprint, r.error.clone()));
+
     let mut lost = dependent.clone();
     lost.delete_feature(point).unwrap();
     m.evaluate(&lost);
-    assert!(m.last_recomputed >= 1, "a feature that named the point must rebuild: {}", m.last_recomputed);
-    assert!(m.result(stop).and_then(|r| r.error.as_ref()).is_some(), "Q fails without P: {:?}", m.result(stop).map(|r| &r.error));
+    assert!(m.last_recomputed >= 1, "B: a feature that named P must rebuild: {}", m.last_recomputed);
+    let q = m.result(stop);
+    assert!(q.and_then(|r| r.error.as_ref()).is_some(), "B: Q fails without P (not stale): {:?}", q.map(|r| &r.error));
+    let plane_after = m.result(plane_on_p).map(|r| (r.fingerprint, r.error.clone(), r.skipped));
+    assert!(
+        plane_after.as_ref().is_some_and(|(fp, err, _)| err.is_some() || plane_before.as_ref().is_some_and(|(fp0, _)| *fp0 != *fp)),
+        "B: PlaneOnP recomputed or failed without P (not a silent keep): before={plane_before:?} after={plane_after:?}"
+    );
+    assert!(!m.state().construct.iter().any(|c| c.feature == point), "B: P is not left in construct after delete");
 }
 
 /// A body made under the name its feature stores is not reused under another body of that name:

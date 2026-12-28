@@ -2565,7 +2565,9 @@ impl Model {
                 ms,
                 skipped,
                 stale: false,
-                fingerprint: prev,
+                // This feature's own key (`fp`), not the chain value carried into the next one
+                // (`prev`). Construction geometry does not advance `prev` (#29661).
+                fingerprint: fp,
                 results: saved_results(r, required_family(&f.kind, &vals)),
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
