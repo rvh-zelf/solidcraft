@@ -1314,14 +1314,16 @@ impl SurfaceSheet {
 
     /// At each end of the edge `a`–`b` (way `d`) of panel `i` where the outline beside it is
     /// round, how far along the edge from that end the outline, followed from the end round the
-    /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
-    /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
-    /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
-    /// while it runs into the panel: where it turns along the edge or back out before the line, the
-    /// end is as far along as it got, which at an inside corner is the edge's own end (#43317).
-    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
-    /// outline doesn't cross the line on lines and arcs.
+    /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts.
+    /// A hit on the convex outside round next to the edge stays at the edge's end (#28979): following
+    /// into that round cut the blank's corners down and left no run of the sheet past the bend for
+    /// its relief. A hit further on (a slant past a round that does not reach the bend's start)
+    /// still widens the bend to where the plate is. On a hole's edge, the hole's loop is followed
+    /// (see [`edge_loop`]). The outline is followed only while it runs into the panel: where it
+    /// turns along the edge or back out before the line, the end is as far along as it got, which
+    /// at an inside corner is the edge's own end (#43317). `None` at an end beside a straight edge,
+    /// where the bend starts on the edge, or where the outline doesn't cross the line on lines and
+    /// arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1383,6 +1385,12 @@ impl SurfaceSheet {
                 }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
+                    // #28979: a hit on the convex outside round next to the edge stays at the edge's
+                    // end. A hit on a later segment (a slant past a round that does not reach the
+                    // bend's start) still widens.
+                    if m == 1 && matches!(s, Seg2::Arc { .. }) {
+                        return along(end);
+                    }
                     return along(p);
                 }
                 // However shallow its slant, a line that runs into the panel is followed to the
@@ -8149,6 +8157,73 @@ mod tests {
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");
             assert_eq!(refolded2.shell_count(), 1, "shift={shift:e}: shell count");
             assert!(refolded2.validity().is_empty(), "shift={shift:e}: validity {:?}", refolded2.validity());
+        }
+    }
+
+    /// #28979: an edge flange on the straight bottom of a 300 × 200 plate with R5 corners (T 2, R 2,
+    /// K 0.33, height 10) stays on that edge (length 290), and both bend ends keep the rule's
+    /// rectangular Slot where the sheet runs on through the rounds. Before, an inside flange grew
+    /// into the rounds (~299.8 long) and an outside one settled to Outline (no relief).
+    #[test]
+    fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_gets_bend_relief() {
+        let v = Vec2::new;
+        let r = 5.0;
+        // CCW outer: bottom straight between the two lower R5 arcs, then round the plate.
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: v(r, 0.0), b: v(300.0 - r, 0.0) },
+                Seg2::Arc { center: v(300.0 - r, r), radius: r, start: -PI / 2.0, sweep: PI / 2.0 },
+                Seg2::Line { a: v(300.0, r), b: v(300.0, 200.0 - r) },
+                Seg2::Arc { center: v(300.0 - r, 200.0 - r), radius: r, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: v(300.0 - r, 200.0), b: v(r, 200.0) },
+                Seg2::Arc { center: v(r, 200.0 - r), radius: r, start: PI / 2.0, sweep: PI / 2.0 },
+                Seg2::Line { a: v(0.0, 200.0 - r), b: v(0.0, r) },
+                Seg2::Arc { center: v(r, r), radius: r, start: PI, sweep: PI / 2.0 },
+            ],
+        }
+        .ccw();
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.33,
+            bend_radius: 2.0,
+            gap: 0.5,
+            corner_relief: crate::sheet::ReliefShape::Round,
+            corner_relief_size: 2.0,
+            relief_width: 2.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let plate = Region2 { outer, holes: Vec::new() };
+        let cases = [("inside", 0.0, 290.0), ("outside", 0.0, 290.0), ("outside", 10.0, 270.0), ("inside", 10.0, 270.0)];
+        for (position, setback, want_len) in cases {
+            let (mut s, _) = crate::SurfaceSheet::base("Body1", "R", &rule, cad_values::Plane::XY, plate.clone(), &[], 1).unwrap();
+            let edge = s.free_edge_at(Vec3::new(150.0, 0.0, 2.0)).unwrap().unwrap();
+            let ends = super::FlangeEnds { setback: (setback, setback), extension: (0.0, 0.0) };
+            let (joints, square) = s
+                .flanges_on(
+                    edge,
+                    &[(super::WHOLE_EDGE.0, super::WHOLE_EDGE.1, 10.0, PI / 2.0, false)],
+                    2.0,
+                    position,
+                    0.0,
+                    ends,
+                    super::HeightFrom::Outer,
+                )
+                .unwrap();
+            s.close_flange_corners(&joints).unwrap();
+            s.slant_open_sides(&square).unwrap();
+            s.clear_of_neighbours(&joints).unwrap();
+            let body = s.build().unwrap();
+            assert_eq!(body.shell_count(), 1, "{position} setback {setback}: shells");
+            assert!(body.validity().is_empty(), "{position} setback {setback}: {:?}", body.validity());
+            let bends = s.bend_infos();
+            assert_eq!(bends.len(), 1, "{position} setback {setback}: bends {:?}", bends.len());
+            assert!((bends[0].length - want_len).abs() < 1e-3, "{position} setback {setback}: length {} not {want_len}", bends[0].length);
+            let Some(JointKind::Bend(bend)) = s.sheet.joints.get(joints[0]).map(|j| &j.kind) else {
+                panic!("{position} setback {setback}: joint not a bend");
+            };
+            let slot = |r: &solidcraft_feature_sheet_metal::Relief| matches!(r, solidcraft_feature_sheet_metal::Relief::Slot { width, depth } if (*width - 2.0).abs() < 1e-9 && (*depth - 1.0).abs() < 1e-9);
+            assert!(slot(&bend.relief.0) && slot(&bend.relief.1), "{position} setback {setback}: relief {:?} not rectangular slots", bend.relief);
         }
     }
 

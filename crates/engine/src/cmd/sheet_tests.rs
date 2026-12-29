@@ -5178,14 +5178,11 @@ fn an_edge_flange_is_refused_on_the_bend_line_of_a_flange() {
 fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_dxf() {
     // A 200 x 100 plate with its corners rounded 8, drawn as arcs, and a 40 high flange on its
     // bottom edge (2 mm, R 1, K 0.5: setback 3 inside, half of it in the middle; BA π, panel
-    // 37). With the bend inside or in the middle the base is cut back through the two lower
-    // arcs: the DXF's outline was about 150 LINEs then, every arc as chords a quarter
-    // millimetre long, where the bend outside gives 6 LINEs and 4 ARCs: each of the flange's
-    // sides is one line through its bend and its panel (their union has no vertex where the
-    // two sides meet in line).
+    // 37). The flange stays on the straight edge between the two lower arcs (#28979); the DXF
+    // keeps 6 LINEs of outline, the bend's centre line and the four arcs. The plate loses what
+    // lies below the bend line across the 184 mm edge alone (the rounds stay whole), and the
+    // flange runs that long.
     let h = 8.0 * (1.0 - 0.5f64.sqrt());
-    // ∫ √(64 − z²): the area under an arc of radius 8, from its centre's height on.
-    let under = |z: f64| z / 2.0 * (64.0 - z * z).sqrt() + 32.0 * (z / 8.0).det_asin();
     for (position, setback) in [("outside", 0.0f64), ("middle", 3.0 / 2.0), ("inside", 3.0)] {
         let mut s = Session::default();
         run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
@@ -5211,10 +5208,8 @@ fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_
         // end) and the bend's centre line; the four corners.
         assert_eq!((lines, radii.len(), shapes.len()), (7, 4, 11), "{position}");
         assert!(radii.iter().all(|r| (r - 8.0).abs() < 1e-9), "{position}: {radii:?}");
-        // The plate less what lies below the bend line, ∫ 184 + 2·√(64 − (8 − y)²) from 0 to the
-        // setback, and the flange along the trimmed edge, which runs from arc to arc.
-        let below = 184.0 * setback + 2.0 * (under(8.0) - under(8.0 - setback));
-        let edge = 184.0 + 2.0 * (64.0 - (8.0 - setback) * (8.0 - setback)).sqrt();
+        let edge = 184.0;
+        let below = edge * setback;
         let want = 20_000.0 - (4.0 - PI) * 64.0 - below + edge * (PI + 37.0);
         let regions = s.model.state().surface_sheets[0].shown().regions;
         assert!(regions.len() == 1 && (regions[0].area() - want).abs() < 1e-6, "{position}: {} vs {want}", regions[0].area());
@@ -17914,19 +17909,94 @@ fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
     }
 }
 
-/// Between rounded outside corners a flange is as wide as the plate is where the bend starts, as
-/// before #43317. The corner at (160, 30) is rounded by 5: 2 inside the edge the plate reaches
-/// x = 155 + √(5² - 3²) = 159, so the bend is 139 long, and below that line the round leaves out
-/// 15 - 6 - 12.5 asin 0.6 of the plate. So it is where the outline runs on from a round at a slant of
-/// 3 in 100 to the edge, far under the slant a sharp corner's flange follows: the plate 400 x 60 is cut
-/// off along the line from (240, 60) to (0, 52.8), which is 2 below the edge at x = 240 - 200 / 3.
+/// #28979: an edge flange on the straight bottom of a 300 × 200 plate with R5 corners (T 2, R 2,
+/// K 0.33, height 10) stays on that edge (x 5 … 295), keeps the two bottom corner rounds (face area
+/// 5π ≈ 15.708 each), and cuts the rule's rectangular bend relief where the sheet runs on past each
+/// bend end through those rounds. Before, an inside flange ran out to x ≈ 0.101 … 299.899 and cut the
+/// rounds down (face area ≈ 2.014), and an outside one spanned 5 … 295 with the rounds whole but cut
+/// no relief. With 10 mm setbacks the wall spans 15 … 285; inside then already cut reliefs at
+/// x 13 … 15 and 285 … 287.
 #[test]
-fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend() {
+fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_gets_bend_relief() {
+    // Quarter-cylinder of the blank's corner round: (π/2)·R·T = 5π.
+    let round_face = 5.0 * PI;
+    let cases = [
+        ("inside", 0.0, 0.0, 5.0, 295.0),
+        ("outside", 0.0, 0.0, 5.0, 295.0),
+        ("outside", 10.0, 10.0, 15.0, 285.0),
+        ("inside", 10.0, 10.0, 15.0, 285.0),
+    ];
+    for (position, start_setback, end_setback, x0, x1) in cases {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "R", "thickness": "2 mm", "k_factor": 0.33, "bend_radius": "2 mm",
+            "relief_width": "2 mm", "relief_depth": "1 mm", "bend_relief_shape": "rectangular", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [300.0, 0.0], [300.0, 200.0], [0.0, 200.0]], "closed": true}));
+        for point in ["l1.start", "l1.end", "l2.end", "l3.end"] {
+            run(&mut s, "sketch.fillet", json!({"point": point, "radius": "5 mm"}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        let mut flange = json!({"edges": [[150.0, 0.0, 2.0]], "height": 10, "angle": 90, "position": position});
+        if start_setback > 0.0 || end_setback > 0.0 {
+            flange["start_setback"] = json!(start_setback);
+            flange["end_setback"] = json!(end_setback);
+        }
+        run(&mut s, "sheet.flange", flange);
+        assert!(no_errors_or_warnings(&s), "{position} setbacks {start_setback}/{end_setback}: {:?}", s.model.results);
+        let f = flat(&mut s);
+        let bend = &f["bends"][0];
+        let (sx, ex) = (bend["start"][0].as_f64().unwrap_or(f64::NAN), bend["end"][0].as_f64().unwrap_or(f64::NAN));
+        let (lo, hi) = (sx.min(ex), sx.max(ex));
+        assert!(
+            (lo - x0).abs() < 1e-3 && (hi - x1).abs() < 1e-3,
+            "{position} setbacks {start_setback}/{end_setback}: wall X {lo} .. {hi}, not {x0} .. {x1}"
+        );
+        // Bottom corner rounds stay whole: pick each round's wall near mid-height of the arc.
+        for (x, y) in [(5.0 - 5.0 / 2.0_f64.sqrt(), 5.0 - 5.0 / 2.0_f64.sqrt()), (300.0 - (5.0 - 5.0 / 2.0_f64.sqrt()), 5.0 - 5.0 / 2.0_f64.sqrt())] {
+            let face = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Body1", "point": [x, y, 1.0]}]}));
+            let area = face["items"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+            assert!(
+                (area - round_face).abs() < 0.05,
+                "{position} setbacks {start_setback}/{end_setback}: corner at ({x}, {y}) area {area}, not {round_face}"
+            );
+        }
+        // Relief past each bend end: a 2 mm slot (issue: 13..15 / 285..287 with 10 mm setbacks).
+        // Mid-thickness of the base, just inside the bend line into the plate.
+        let (left, right) = (lo - 1.0, hi + 1.0);
+        let y_in = match position {
+            "outside" => 0.5,
+            _ => 4.0 - 0.5,
+        };
+        assert!(!contains(&s, [left, y_in, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {left}");
+        assert!(!contains(&s, [right, y_in, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {right}");
+        assert!(contains(&s, [left - 3.0, y_in.max(1.0), 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside left relief");
+        assert!(contains(&s, [right + 3.0, y_in.max(1.0), 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside right relief");
+        assert_eq!(s.model.state().bodies.len(), 1, "{position}");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{position}");
+    }
+}
+
+/// Between rounded outside corners a flange stays on the straight edge it was picked on (#28979):
+/// it used to run into the rounds as wide as the plate is where the bend starts. The corner at
+/// (160, 30) is rounded by 5, so the edge runs x 20 … 155 and the bend is 135 long. Where the
+/// outline runs on from a round at a slant of 3 in 100 to the edge, the bend still widens past the
+/// round to where that slant crosses the bend's start: the plate 400 x 60 is cut off along the line
+/// from (240, 60) to (0, 52.8), which is 2 below the edge at x = 240 - 200 / 3.
+#[test]
+fn a_flange_beside_a_rounded_outside_corner_stays_on_the_edge() {
     let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
-    let want = 5120.0 - (9.0 - 12.5 * 0.6_f64.det_asin()) + 139.0 * (13.0 + 0.75 * PI);
+    let area = 5400.0 - 25.0 * (1.0 - PI / 4.0);
+    // Inside, start 2: the flange takes that of the plate along the 135 mm edge and adds 13 of wall
+    // and the bend, 0.75π folded.
+    let want = area + 135.0 * (11.0 + 0.75 * PI);
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
-        assert!((volume - want).abs() < 1e-3 && (length - 139.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+        assert!((volume - want).abs() < 1e-3 && (length - 135.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
     let shallow = [[0.0, 0.0], [400.0, 0.0], [400.0, 60.0], [240.0, 60.0], [0.0, 52.8]];
     for (position, start) in [("inside", 2.0), ("middle", 1.0)] {
