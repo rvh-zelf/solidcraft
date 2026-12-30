@@ -6063,9 +6063,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside it to its far side (#43317): they rebuild once, so a design that comes out
         // differently says so.
         "sheet-flange-past-a-rounded-inside-corner-43317".hash(&mut h);
-        // Saved flanges on a straight edge between rounded outside corners ran into those rounds
-        // when set inside, and cut no bend relief when the sheet ran on past the ends (#28979):
-        // they rebuild once, so a design that comes out differently says so.
+        // Saved inside-position flanges on a straight edge between rounded outside corners ran
+        // into those rounds (#28979): they rebuild once, so a design that comes out differently
+        // says so.
         "sheet-flange-between-rounded-outside-corners-28979".hash(&mut h);
     }
     if matches!(

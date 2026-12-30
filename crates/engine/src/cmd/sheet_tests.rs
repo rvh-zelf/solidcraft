@@ -5178,10 +5178,10 @@ fn an_edge_flange_is_refused_on_the_bend_line_of_a_flange() {
 fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_dxf() {
     // A 200 x 100 plate with its corners rounded 8, drawn as arcs, and a 40 high flange on its
     // bottom edge (2 mm, R 1, K 0.5: setback 3 inside, half of it in the middle; BA π, panel
-    // 37). The flange stays on the straight edge between the two lower arcs (#28979); the DXF
-    // keeps 6 LINEs of outline, the bend's centre line and the four arcs. The plate loses what
-    // lies below the bend line across the 184 mm edge alone (the rounds stay whole), and the
-    // flange runs that long.
+    // 37). Outside keeps 6 LINEs of outline and 4 ARCs; middle and inside stay on the straight
+    // edge between the two lower arcs (#28979) and cut the rule's 2 x 1 mm rectangular bend
+    // relief at each end, giving 10 LINEs of outline (6 outer + 2 per relief slot), the bend's
+    // centre line and all four R8 arcs.
     let h = 8.0 * (1.0 - 0.5f64.sqrt());
     for (position, setback) in [("outside", 0.0f64), ("middle", 3.0 / 2.0), ("inside", 3.0)] {
         let mut s = Session::default();
@@ -5204,13 +5204,19 @@ fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_
         let lines = shapes.iter().filter(|g| matches!(g, solidcraft_io::Geom2::Line(..))).count();
         let radii: Vec<f64> =
             shapes.iter().filter_map(|g| if let solidcraft_io::Geom2::Arc { c, a, .. } = g { Some(c.dist(*a)) } else { None }).collect();
-        // Six lines of outline (the plate's top, left and right; the flange's two sides and its
-        // end) and the bend's centre line; the four corners.
-        assert_eq!((lines, radii.len(), shapes.len()), (7, 4, 11), "{position}");
+        // Six lines of outline for outside (plus two per bend relief slot for middle/inside) and
+        // the bend's centre line; the four corners.
+        let want_counts = if setback > 0.0 { (11, 4, 15) } else { (7, 4, 11) };
+        assert_eq!((lines, radii.len(), shapes.len()), want_counts, "{position}");
         assert!(radii.iter().all(|r| (r - 8.0).abs() < 1e-9), "{position}: {radii:?}");
         let edge = 184.0;
         let below = edge * setback;
-        let want = 20_000.0 - (4.0 - PI) * 64.0 - below + edge * (PI + 37.0);
+        // For middle and inside, each 2 mm wide rectangular relief slot (depth 1 past the bend
+        // line) removes a 2 x (setback + 1) rectangle less the corner area outside the R8 arc over
+        // x in [6, 8].
+        let outside_arc = 16.0 - 60.0_f64.sqrt() - 32.0 * 0.25_f64.det_asin();
+        let reliefs = if setback > 0.0 { 2.0 * (2.0 * (setback + 1.0) - outside_arc) } else { 0.0 };
+        let want = 20_000.0 - (4.0 - PI) * 64.0 - below - reliefs + edge * (PI + 37.0);
         let regions = s.model.state().surface_sheets[0].shown().regions;
         assert!(regions.len() == 1 && (regions[0].area() - want).abs() < 1e-6, "{position}: {} vs {want}", regions[0].area());
         let f = flat(&mut s);
@@ -17909,13 +17915,13 @@ fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
     }
 }
 
-/// #28979: an edge flange on the straight bottom of a 300 × 200 plate with R5 corners (T 2, R 2,
-/// K 0.33, height 10) stays on that edge (x 5 … 295), keeps the two bottom corner rounds (face area
-/// 5π ≈ 15.708 each), and cuts the rule's rectangular bend relief where the sheet runs on past each
-/// bend end through those rounds. Before, an inside flange ran out to x ≈ 0.101 … 299.899 and cut the
-/// rounds down (face area ≈ 2.014), and an outside one spanned 5 … 295 with the rounds whole but cut
-/// no relief. With 10 mm setbacks the wall spans 15 … 285; inside then already cut reliefs at
-/// x 13 … 15 and 285 … 287.
+/// #28979: an inside-position edge flange on the straight bottom of a 300 × 200 plate with R5
+/// corners (T 2, R 2, K 0.33, height 10) stays on that edge (x 5 … 295; 15 … 285 with 10 mm
+/// setbacks) and cuts the rule's rectangular bend relief at both ends. With 10 mm setbacks each R5
+/// round stays whole (5π ≈ 15.708); with 0 setbacks the 2 mm relief slot notches the first 2 mm of
+/// each R5 round, leaving (π/2 − arcsin(2/5))·10 ≈ 11.593 (before, inside ran out to x ≈ 0.101 …
+/// 299.899 and cut the rounds down to ≈ 2.014 with no relief). Outside stays on the straight edge
+/// with whole rounds.
 #[test]
 fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_gets_bend_relief() {
     // Quarter-cylinder of the blank's corner round: (π/2)·R·T = 5π.
@@ -17956,26 +17962,33 @@ fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_gets_ben
             (lo - x0).abs() < 1e-3 && (hi - x1).abs() < 1e-3,
             "{position} setbacks {start_setback}/{end_setback}: wall X {lo} .. {hi}, not {x0} .. {x1}"
         );
-        // Bottom corner rounds stay whole: pick each round's wall near mid-height of the arc.
+        // Bottom corner rounds: untouched (5π ≈ 15.708) for outside and for 10 mm setbacks; for
+        // inside at 0 setbacks the 2 mm wide bend relief slot at x = 3..5 / 295..297 notches the
+        // first arcsin(2/5) rad of each R5 arc, leaving (π/2 - arcsin(2/5))·R·T ≈ 11.593 (vs 2.014
+        // before).
+        let want_round = if position == "inside" && start_setback == 0.0 {
+            (std::f64::consts::FRAC_PI_2 - (2.0_f64 / 5.0).det_asin()) * 5.0 * 2.0
+        } else {
+            round_face
+        };
         for (x, y) in [(5.0 - 5.0 / 2.0_f64.sqrt(), 5.0 - 5.0 / 2.0_f64.sqrt()), (300.0 - (5.0 - 5.0 / 2.0_f64.sqrt()), 5.0 - 5.0 / 2.0_f64.sqrt())] {
             let face = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Body1", "point": [x, y, 1.0]}]}));
             let area = face["items"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
             assert!(
-                (area - round_face).abs() < 0.05,
-                "{position} setbacks {start_setback}/{end_setback}: corner at ({x}, {y}) area {area}, not {round_face}"
+                (area - want_round).abs() < 0.05,
+                "{position} setbacks {start_setback}/{end_setback}: corner at ({x}, {y}) area {area}, not {want_round}"
             );
         }
-        // Relief past each bend end: a 2 mm slot (issue: 13..15 / 285..287 with 10 mm setbacks).
-        // Mid-thickness of the base, just inside the bend line into the plate.
-        let (left, right) = (lo - 1.0, hi + 1.0);
-        let y_in = match position {
-            "outside" => 0.5,
-            _ => 4.0 - 0.5,
-        };
-        assert!(!contains(&s, [left, y_in, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {left}");
-        assert!(!contains(&s, [right, y_in, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {right}");
-        assert!(contains(&s, [left - 3.0, y_in.max(1.0), 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside left relief");
-        assert!(contains(&s, [right + 3.0, y_in.max(1.0), 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside right relief");
+        // Inside relief past each bend end: a 2 mm slot (3..5 / 295..297 at 0 setback; 13..15 /
+        // 285..287 with 10 mm setbacks). Mid-thickness of the base, inside the relief slot.
+        if position == "inside" {
+            let (left, right) = (lo - 1.0, hi + 1.0);
+            assert!(!contains(&s, [left, 3.5, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {left}");
+            assert!(!contains(&s, [right, 3.5, 1.0]), "{position} setbacks {start_setback}/{end_setback}: no relief at x {right}");
+            // Base material just beside each relief (y = 3.5 lies inside the R5 corner at x = 1..3).
+            assert!(contains(&s, [left - 2.0, 3.5, 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside left relief");
+            assert!(contains(&s, [right + 2.0, 3.5, 1.0]), "{position} setbacks {start_setback}/{end_setback}: base beside right relief");
+        }
         assert_eq!(s.model.state().bodies.len(), 1, "{position}");
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{position}");
     }

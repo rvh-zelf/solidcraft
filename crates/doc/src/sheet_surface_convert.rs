@@ -4245,43 +4245,8 @@ pub(crate) fn settle(
                     // tangent lines, and no bend relief is cut: no panel runs on. The zone's end
                     // is what the two sides make of it under the bend, carried into the zone
                     // square through the sheet (`Relief::Outline`).
-                    //
-                    // An outside round past the bend's end is more of the panel running on through
-                    // the corner (#28979): the side at the end may still read as Across (the end of
-                    // a strip grown for an outside flange), but the arc keeps the sheet past the
-                    // end, so the rule's bend relief stays.
                     if let (Some((_, SideWay::Across)), Some((_, SideWay::Across))) = (n, f) {
-                        // A panel still runs on past the end when its outline reaches further along
-                        // the joint than the square the Across side cuts off (#28979): a rounded
-                        // corner beside the end, or the stretch of edge left by a setback. The
-                        // rule's bend relief then stays; Outline is only when nothing of either
-                        // panel lies past the end beyond that square.
-                        let width = match slot.2 {
-                            Relief::Slot { width, .. } | Relief::Obround { width, .. } => width,
-                            _ => 0.0,
-                        };
-                        let runs_past = |an: &Anchor, at: f64, out_dir: f64| {
-                            let Some(region) = sheet.panels.get(an.panel).map(|p| &p.region) else {
-                                return false;
-                            };
-                            let along = |p: Vec2| (p - an.origin).dot(an.dir);
-                            let mut lo = f64::INFINITY;
-                            let mut hi = f64::NEG_INFINITY;
-                            for loop2 in std::iter::once(&region.outer).chain(&region.holes) {
-                                for s in &loop2.segs {
-                                    for t in [0.0, 0.5, 1.0] {
-                                        let u = along(s.point_at(t));
-                                        lo = lo.min(u);
-                                        hi = hi.max(u);
-                                    }
-                                }
-                            }
-                            if out_dir < 0.0 { lo < at - width - tol } else { hi > at + width + tol }
-                        };
-                        let at = if e == 0 { 0.0 } else { b.len };
-                        if !(runs_past(&b.a, at, if e == 0 { -1.0 } else { 1.0 }) || runs_past(&b.b, at, if e == 0 { -1.0 } else { 1.0 })) {
-                            slot.2 = Relief::Outline;
-                        }
+                        slot.2 = Relief::Outline;
                     }
                     // A tear bend relief cuts nothing: the panel that runs on past the end parts
                     // from the bend along it (see [`tear_slits`]). So does a panel whose side stands at

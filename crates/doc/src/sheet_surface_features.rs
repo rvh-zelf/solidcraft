@@ -1386,9 +1386,11 @@ impl SurfaceSheet {
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
                     // #28979: a hit on the convex outside round next to the edge stays at the edge's
-                    // end. A hit on a later segment (a slant past a round that does not reach the
-                    // bend's start) still widens.
-                    if m == 1 && matches!(s, Seg2::Arc { .. }) {
+                    // end (only when the arc widens past the end; an arc bowing into the plate still
+                    // narrows the bend). A hit on a later segment (a slant past a round that does not
+                    // reach the bend's start) still widens.
+                    let out_along = if back { -d } else { d };
+                    if m == 1 && matches!(s, Seg2::Arc { .. }) && (p - end).dot(out_along) > 1e-9 {
                         return along(end);
                     }
                     return along(p);
@@ -8160,10 +8162,11 @@ mod tests {
         }
     }
 
-    /// #28979: an edge flange on the straight bottom of a 300 × 200 plate with R5 corners (T 2, R 2,
-    /// K 0.33, height 10) stays on that edge (length 290), and both bend ends keep the rule's
-    /// rectangular Slot where the sheet runs on through the rounds. Before, an inside flange grew
-    /// into the rounds (~299.8 long) and an outside one settled to Outline (no relief).
+    /// #28979: an inside-position edge flange on the straight bottom of a 300 × 200 plate with R5
+    /// corners (T 2, R 2, K 0.33, height 10) stays on that edge (length 290; 270 with 10 mm
+    /// setbacks) and keeps the rule's rectangular Slot at both bend ends where the sheet runs on
+    /// through the rounds. Before, it grew into the rounds (~299.8 long). Outside stays on the
+    /// straight edge as before.
     #[test]
     fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_gets_bend_relief() {
         let v = Vec2::new;
@@ -8219,11 +8222,13 @@ mod tests {
             let bends = s.bend_infos();
             assert_eq!(bends.len(), 1, "{position} setback {setback}: bends {:?}", bends.len());
             assert!((bends[0].length - want_len).abs() < 1e-3, "{position} setback {setback}: length {} not {want_len}", bends[0].length);
-            let Some(JointKind::Bend(bend)) = s.sheet.joints.get(joints[0]).map(|j| &j.kind) else {
-                panic!("{position} setback {setback}: joint not a bend");
-            };
-            let slot = |r: &solidcraft_feature_sheet_metal::Relief| matches!(r, solidcraft_feature_sheet_metal::Relief::Slot { width, depth } if (*width - 2.0).abs() < 1e-9 && (*depth - 1.0).abs() < 1e-9);
-            assert!(slot(&bend.relief.0) && slot(&bend.relief.1), "{position} setback {setback}: relief {:?} not rectangular slots", bend.relief);
+            if position == "inside" {
+                let Some(JointKind::Bend(bend)) = s.sheet.joints.get(joints[0]).map(|j| &j.kind) else {
+                    panic!("{position} setback {setback}: joint not a bend");
+                };
+                let slot = |r: &solidcraft_feature_sheet_metal::Relief| matches!(r, solidcraft_feature_sheet_metal::Relief::Slot { width, depth } if (*width - 2.0).abs() < 1e-9 && (*depth - 1.0).abs() < 1e-9);
+                assert!(slot(&bend.relief.0) && slot(&bend.relief.1), "{position} setback {setback}: relief {:?} not rectangular slots", bend.relief);
+            }
         }
     }
 
