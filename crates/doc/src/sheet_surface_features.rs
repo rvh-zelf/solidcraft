@@ -1374,13 +1374,13 @@ impl SurfaceSheet {
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts.
     /// An outside round that meets the bend-start line past the edge end keeps the flange on the
     /// straight edge (#28979): extending onto the round would cut the corner down, and bend relief
-    /// is cut where the plate runs on through the round instead. A side wall past the round (mostly
-    /// across the edge) is treated the same. A slanted straight side past the end is still followed
-    /// (see the shallow-side case). On a hole's edge, the hole's loop is followed (see
-    /// [`edge_loop`]). The outline is followed only while it runs into the panel: where it turns
-    /// along the edge or back out before the line, the end is as far along as it got, which at an
-    /// inside corner is the edge's own end (#43317). `None` at an end beside a straight edge, where
-    /// the bend starts on the edge, or where the outline doesn't cross the line on lines and arcs.
+    /// is cut where the plate runs on through the round instead. A side past the round is treated
+    /// the same: if the edge ends at a round, the flange ends there, whatever comes after the round.
+    /// On a hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed
+    /// only while it runs into the panel: where it turns along the edge or back out before the
+    /// line, the end is as far along as it got, which at an inside corner is the edge's own end
+    /// (#43317). `None` at an end beside a straight edge, where the bend starts on the edge, or
+    /// where the outline doesn't cross the line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1422,24 +1422,10 @@ impl SurfaceSheet {
         };
         // How far along from `end` lands past the edge end (off the straight stretch).
         let past_end = |along: f64, back: bool| if back { along < -1e-9 } else { along > 1e-9 };
-        // A crossing past the edge end on an outside round, or on a side wall that only steps
-        // across the edge (mostly square to it), stays on the straight edge (#28979). A slant that
-        // runs on past the end is followed.
-        let keep_on_edge = |seg: &Seg2, along: f64, back: bool| -> bool {
-            if !past_end(along, back) {
-                return false;
-            }
-            match *seg {
-                Seg2::Arc { .. } => true,
-                Seg2::Line { a: x, b: y } => {
-                    let dir = y - x;
-                    dir.dot(inward).abs() > 2.0 * dir.dot(d).abs()
-                }
-                _ => false,
-            }
-        };
         // From the end round the outline: back along the segments before the edge, or on along
-        // those after it; the first crossing as walked.
+        // those after it; the first crossing as walked. A crossing past the edge end stays on the
+        // straight edge (#28979): the edge ended at a round, so the flange ends there whatever
+        // comes after the round.
         let walk = |end: Vec2, back: bool| -> Option<f64> {
             let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
             if matches!(at(1)?, Seg2::Line { .. }) {
@@ -1461,10 +1447,10 @@ impl SurfaceSheet {
                 let hit = meets(seg).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
                     let s = along(p);
-                    return Some(if keep_on_edge(seg, s, back) { 0.0 } else { s });
+                    return Some(if past_end(s, back) { 0.0 } else { s });
                 }
-                // However shallow its slant, a line that runs into the panel is followed to the
-                // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
+                // A line that runs into the panel is followed to the bend's start; one that runs
+                // along the edge (to 1e-7 mm) or back out is not.
                 let to = seg.point_at(if back { 0.0 } else { 1.0 });
                 if depth(to) <= depth(deepest) + 1e-7 {
                     let s = along(deepest);
@@ -8264,10 +8250,11 @@ mod tests {
     }
 
     /// A 300 × 200 plate with R5 outside corners, 2 mm sheet, bend radius 2, K 0.33: an edge flange
-    /// 10 mm high on the bottom straight edge (x 5 … 295) stays on that edge, keeps the corner
-    /// rounds intact, and cuts the rule's rectangular bend relief at both ends, inside and outside
-    /// (#28979). With 10 mm setbacks the wall is 15 … 285 and the reliefs sit at 13 … 15 and
-    /// 285 … 287; without setbacks the same reliefs sit at the edge ends.
+    /// 10 mm high on the bottom straight edge (x 5 … 295) stays on that edge and keeps the corner
+    /// rounds intact (#28979). Inside (and with setbacks) cuts the rule's rectangular bend relief
+    /// at both ends; outside has no metal beside the bend to free, so it is not marked as a Slot.
+    /// With 10 mm setbacks the wall is 15 … 285 and the reliefs sit at 13 … 15 and 285 … 287;
+    /// without setbacks the same reliefs sit at the edge ends.
     #[test]
     fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_cuts_relief() {
         use std::f64::consts::{FRAC_PI_2, PI};
@@ -8326,9 +8313,15 @@ mod tests {
                 (lo - want_lo).abs() < 1e-3 && (hi - want_hi).abs() < 1e-3,
                 "{position} setback {setback}: bend x {lo} .. {hi}, want {want_lo} .. {want_hi}"
             );
+            // Outside has nothing beside the bend to cut free, so it must not be marked Slot.
             for (end, relief) in [(false, bend.relief.0), (true, bend.relief.1)] {
-                let ok = matches!(relief, Relief::Slot { width, .. } if (width - t).abs() < 1e-9);
-                assert!(ok, "{position} setback {setback} end {end}: {relief:?}, want Slot width {t}");
+                if position == "outside" {
+                    let ok = matches!(relief, Relief::Outline | Relief::None);
+                    assert!(ok, "{position} setback {setback} end {end}: {relief:?}, want Outline (no Slot)");
+                } else {
+                    let ok = matches!(relief, Relief::Slot { width, .. } if (width - t).abs() < 1e-9);
+                    assert!(ok, "{position} setback {setback} end {end}: {relief:?}, want Slot width {t}");
+                }
             }
             // Each bottom corner round keeps its full cylindrical face (π R t / 2).
             let cyl: Vec<f64> = (0..body.face_count())

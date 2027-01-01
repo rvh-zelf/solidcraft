@@ -18125,9 +18125,9 @@ fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
 
 /// Beside a rounded outside corner a flange stays on the straight edge (#28979): the corner at
 /// (160, 30) rounded by 5 leaves the edge from x 20 to 155, so the bend is 135 long, and the round
-/// stays whole with bend relief at that end. A shallow slant past the end is still followed: the
-/// plate 400 x 60 is cut off along the line from (240, 60) to (0, 52.8), which is 2 below the edge
-/// at x = 240 − 200 / 3.
+/// stays whole with bend relief at that end. A shallow slant past the round is not followed: the
+/// plate 400 x 60 is cut off along the line from (240, 60) to (0, 52.8), and with R3 at that end
+/// the flange still ends where the straight edge ends.
 #[test]
 fn a_flange_beside_a_rounded_outside_corner_stays_on_the_straight_edge() {
     let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
@@ -18137,12 +18137,14 @@ fn a_flange_beside_a_rounded_outside_corner_stays_on_the_straight_edge() {
         let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
         assert!((volume - want).abs() < 1e-3 && (length - 135.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
+    // Turn at (240, 60) is atan(0.03); the R3 fillet shortens the 160 mm edge by R tan(φ/2).
     let shallow = [[0.0, 0.0], [400.0, 0.0], [400.0, 60.0], [240.0, 60.0], [0.0, 52.8]];
+    let phi = 0.03_f64.det_atan();
+    let wide = 160.0 - 3.0 * (phi / 2.0).det_tan();
+    let fillet = 9.0 * ((phi / 2.0).det_tan() - phi / 2.0);
     for (position, start) in [("inside", 2.0), ("middle", 1.0)] {
-        // Past the edge's end the plate reaches `start` below the edge for this much more.
-        let past = start / 0.03;
-        let wide = 160.0 + past;
-        let area = 400.0 * 60.0 - 240.0 * 7.2 / 2.0 - 160.0 * start - past * start / 2.0;
+        // Edge ends at a round: flange stays on that edge even though the side after is shallow.
+        let area = 400.0 * 60.0 - 240.0 * 7.2 / 2.0 - fillet - wide * start;
         let want = area + wide * (13.0 + 0.75 * PI);
         for z in [0.0, 1.0] {
             let [volume, _, length] = flange_between_rounds(&shallow, &[("l3.end", 3.0)], [320.0, 60.0, z], position);

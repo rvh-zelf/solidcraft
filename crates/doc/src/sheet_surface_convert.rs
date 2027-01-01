@@ -1157,11 +1157,15 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                 }
             }
         }
-        // An outside rounded corner past the bend's end: the panel runs on through the round
-        // (#28979). An outside flange's strip can leave a square side Across at the end, which
-        // would otherwise look like neither panel runs on and skip the bend relief. The round
-        // still meets the old edge (same place along the bend as the sharp), not the sharp
-        // itself. A slant that meets past the end is still followed (see the shallow-side case).
+        if let Some((_, s, way)) = beside {
+            // An outside flange's strip can leave a square Across at the end beside an outside
+            // round. Keep that Across so both panels Outline: there is no metal beside an outside
+            // bend to free with a Slot (#28979).
+            return Some((s, way));
+        }
+        // An outside rounded corner past the bend's end with no side at the end: the panel runs on
+        // through the round (#28979), so inside and middle keep the rule's bend relief. The round
+        // still meets the old edge (same place along the bend as the sharp), not the sharp itself.
         // An inside round (midpoint off the panel) is not that (#43317).
         let into_from_anchor = (tangent - base).signum();
         let round_past = std::iter::once(&region.outer).chain(&region.holes).flat_map(|l| &l.segs).any(|s| {
@@ -1173,14 +1177,6 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
             let mid = flat(s.point_at(0.5));
             (mid.0 - end) * inward < -tol && (mid.1 - base) * into_from_anchor > tol
         });
-        if let Some((_, s, way)) = beside {
-            // Square side at the end with an outside round: Slot (#28979). A slant past the end
-            // keeps its Outline end.
-            if round_past && (s - end).abs() <= tol {
-                return None;
-            }
-            return Some((s, way));
-        }
         if round_past {
             return None;
         }
@@ -4268,8 +4264,15 @@ pub(crate) fn settle(
                     // there, inside each other's metal. So past the end both panels stop at their
                     // tangent lines, and no bend relief is cut: no panel runs on. The zone's end
                     // is what the two sides make of it under the bend, carried into the zone
-                    // square through the sheet (`Relief::Outline`).
-                    if let (Some((_, SideWay::Across)), Some((_, SideWay::Across))) = (n, f) {
+                    // square through the sheet (`Relief::Outline`). An outside strip that stops on
+                    // the tangent at a round reads Ends at the bend end instead of Across; that is
+                    // still no metal beside the bend to free, so no Slot (#28979).
+                    let at_end = |side: Option<(f64, SideWay)>| side.filter(|(s, _)| (s - end).abs() <= tol).map(|(_, w)| w);
+                    let square = |w: SideWay| matches!(w, SideWay::Across | SideWay::Ends);
+                    if let (Some(wn), Some(wf)) = (at_end(n), at_end(f))
+                        && square(wn)
+                        && square(wf)
+                    {
                         slot.2 = Relief::Outline;
                     }
                     // A tear bend relief cuts nothing: the panel that runs on past the end parts
